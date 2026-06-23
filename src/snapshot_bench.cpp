@@ -48,6 +48,29 @@ static inline double seconds_between(timespec a, timespec b)
 	return (b.tv_sec - a.tv_sec) + (b.tv_nsec - a.tv_nsec) / 1e9;
 }
 
+/* Bytes this process has actually fetched from the block layer, as reported by
+   /proc/self/io "read_bytes". Unlike rchar (which counts bytes returned to
+   read()/page-cache hits too), read_bytes only counts IO that hit storage, so
+   the delta around a cold load is the true disk traffic the strategy caused.
+   Returns UINT64_MAX if it could not be read. */
+static uint64_t read_bytes_now()
+{
+	FILE* f = fopen("/proc/self/io", "re");
+	if (!f)
+		return UINT64_MAX;
+	char line[128];
+	uint64_t val = UINT64_MAX;
+	while (fgets(line, sizeof(line), f)) {
+		unsigned long long v;
+		if (sscanf(line, "read_bytes: %llu", &v) == 1) {
+			val = v;
+			break;
+		}
+	}
+	fclose(f);
+	return val;
+}
+
 struct Stats {
 	double avg = 0, median = 0, p90 = 0, min = 0, max = 0;
 };
@@ -202,14 +225,18 @@ static size_t replay_request(tinykvm::Machine& vm)
 	return pages;
 }
 
-/* Cold-load a snapshot and run the request against it, timed end to end. */
-static double timed_cold_load(const std::string& path, bool can_drop, size_t* out_touched)
+/* Cold-load a snapshot and run the request against it, timed end to end.
+   out_read_bytes receives the bytes fetched from the block layer during the
+   load (0 if /proc/self/io is unavailable). */
+static double timed_cold_load(const std::string& path, bool can_drop,
+	size_t* out_touched, uint64_t* out_read_bytes)
 {
 	if (can_drop)
 		drop_caches();
 
 	auto options = base_options(path, tinykvm::MachineOptions::SnapshotMode::Open);
 
+	const uint64_t rb0 = read_bytes_now();
 	asm("" ::: "memory");
 	auto t0 = time_now();
 	asm("" ::: "memory");
@@ -222,8 +249,12 @@ static double timed_cold_load(const std::string& path, bool can_drop, size_t* ou
 	asm("" ::: "memory");
 	auto t1 = time_now();
 	asm("" ::: "memory");
+	const uint64_t rb1 = read_bytes_now();
 
 	if (out_touched) *out_touched = touched;
+	if (out_read_bytes)
+		*out_read_bytes = (rb0 == UINT64_MAX || rb1 == UINT64_MAX || rb1 < rb0)
+			? 0 : (rb1 - rb0);
 	return seconds_between(t0, t1);
 }
 
@@ -285,14 +316,21 @@ int main(int argc, char** argv)
 	printf("\n=== Cold load (%d trials each) ===\n", TRIALS);
 	for (int s = 0; s < 3; s++) {
 		std::vector<double> times;
+		std::vector<double> read_mibs;
 		size_t touched = 0;
-		for (int t = 0; t < TRIALS; t++)
-			times.push_back(timed_cold_load(paths[s], can_drop, &touched));
+		for (int t = 0; t < TRIALS; t++) {
+			uint64_t rb = 0;
+			times.push_back(timed_cold_load(paths[s], can_drop, &touched, &rb));
+			read_mibs.push_back(rb / (1024.0 * 1024.0));
+		}
 		Stats st = summarize(times);
+		Stats rd = summarize(read_mibs);
 		printf("%s med %7.2f ms  avg %7.2f ms  p90 %7.2f ms  min %7.2f ms  max %7.2f ms  (%zu pages)\n",
 			strategy_name(Strategy(s)),
 			st.median * 1e3, st.avg * 1e3, st.p90 * 1e3,
 			st.min * 1e3, st.max * 1e3, touched);
+		printf("              disk read: med %7.2f MiB  avg %7.2f MiB  min %7.2f MiB  max %7.2f MiB\n",
+			rd.median, rd.avg, rd.min, rd.max);
 	}
 
 	for (int s = 0; s < 3; s++)
